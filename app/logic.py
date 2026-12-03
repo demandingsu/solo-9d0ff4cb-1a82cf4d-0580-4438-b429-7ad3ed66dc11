@@ -6,10 +6,16 @@
 
 from collections import deque
 
-from .data import CORRIDORS, DAY_MINUTES, ENTRANCE, NODES, ZONES
+from .data import CORRIDORS, DAY_MINUTES, ENTRANCE, NODES, ZONES, hhmm
 
 # 一条封道记录：(corridor_id, start_minute, end_minute)
 Closure = tuple[str, int, int]
+
+# 围栏动作 / 现状
+FENCE_PLACE = "place"          # 摆栏
+FENCE_REMOVE = "remove"        # 撤栏
+FENCE_STATE_FENCED = "fenced"  # 有栏
+FENCE_STATE_NONE = "none"      # 无栏（初始状态）
 
 
 def build_adjacency(closed: set[str]) -> dict[str, list[tuple[str, str]]]:
@@ -109,3 +115,111 @@ def check_base_graph() -> None:
     missing = [z for z in ZONES if z not in reachable]
     assert not missing, f"内置布局不连通，展区不可达: {missing}"
     assert DAY_MINUTES == 1440
+
+
+# ---------------------------------------------------------------------------
+# 围栏交接：按当日分钟对照"获批封道覆盖"与"最近一次摆撤确认现状"
+#
+# 核心规则：某分钟 m 上，只要还有任一获批封道区间 [start, end) 覆盖该过道
+# （start <= m < end），围栏就应当留着（有栏）。现状只由该过道最近一次
+# fence_events 确认决定：place -> 有栏，remove 或从无记录 -> 无栏。
+# 于是待办只有两类：
+#   - 该分钟有封道覆盖 + 现状无栏 -> place（摆栏）
+#   - 该分钟无封道覆盖 + 现状有栏 -> remove（撤栏）
+# 两者一致则无待办。封道首尾相接（如 [600,660) 后接 [660,720)）时，
+# 边界分钟 660 仍被后一段覆盖，围栏连续留设，不会误生撤栏待办。
+# ---------------------------------------------------------------------------
+
+def fence_state_of(last_action: str | None) -> str:
+    """最近一次确认动作 -> 围栏现状；无记录/撤栏均为无栏。"""
+    return FENCE_STATE_FENCED if last_action == FENCE_PLACE else FENCE_STATE_NONE
+
+
+def closure_brief(c: dict) -> dict:
+    """封道明细 -> 对外简短结构。"""
+    return {
+        "batch_id": c["batch_id"],
+        "note": c.get("batch_note"),
+        "start_minute": c["start_minute"],
+        "end_minute": c["end_minute"],
+        "period": f"{hhmm(c['start_minute'])}-{hhmm(c['end_minute'])}",
+    }
+
+
+def corridor_covered_at(details: list[dict], corridor_id: str, minute: int) -> bool:
+    """某办理分钟上，该过道是否被任一最新获批封道区间覆盖。"""
+    return any(
+        c["corridor_id"] == corridor_id
+        and c["start_minute"] <= minute < c["end_minute"]
+        for c in details
+    )
+
+
+def build_fence_todos(
+    closure_details: list[dict],
+    latest_map: dict[str, tuple[int, str]],
+    minute: int,
+) -> list[dict]:
+    """生成某当日分钟的围栏交接待办列表（仅含现状与应有状态不一致的过道）。
+
+    closure_details: db.load_closure_details 的结果（全部已获批封道+批次信息）。
+    latest_map:      db.latest_fence_map 的结果：corridor_id -> (最近确认 id, action)。
+    """
+    active_by_corridor: dict[str, list[dict]] = {}
+    for c in closure_details:
+        if c["start_minute"] <= minute < c["end_minute"]:
+            active_by_corridor.setdefault(c["corridor_id"], []).append(c)
+
+    todos: list[dict] = []
+    for cid in sorted(CORRIDORS):
+        version, last_action = latest_map.get(cid, (0, None))
+        state = fence_state_of(last_action)
+        active = sorted(
+            active_by_corridor.get(cid, []),
+            key=lambda c: (c["start_minute"], c["closure_id"]),
+        )
+        covered = bool(active)
+
+        if covered and state == FENCE_STATE_NONE:
+            action = FENCE_PLACE
+        elif not covered and state == FENCE_STATE_FENCED:
+            action = FENCE_REMOVE
+        else:
+            continue  # 现状与该分钟应有状态一致，无待办
+
+        a, b = CORRIDORS[cid]
+        item: dict = {
+            "corridor_id": cid,
+            "endpoints": [a, b],
+            "action": action,
+            "action_text": "摆放围栏" if action == FENCE_PLACE else "撤除围栏",
+            "current_state": state,
+            "current_state_text": "有栏" if state == FENCE_STATE_FENCED else "无栏",
+            "fence_version": version,
+            "minute": minute,
+            "time": hhmm(minute),
+            "active_closures": [closure_brief(c) for c in active],
+        }
+
+        if action == FENCE_PLACE:
+            periods = "、".join(brief["period"] for brief in item["active_closures"])
+            item["reason"] = (
+                f"{hhmm(minute)} 有 {len(active)} 条获批封道覆盖本过道（{periods}），"
+                "按规则围栏应留设；但最近一次摆撤确认的现状为无栏，需摆栏。"
+            )
+        else:
+            history = [c for c in closure_details if c["corridor_id"] == cid]
+            latest_closure = max(history, key=lambda c: c["end_minute"]) if history else None
+            item["latest_closure"] = closure_brief(latest_closure) if latest_closure else None
+            if latest_closure is not None:
+                item["reason"] = (
+                    f"{hhmm(minute)} 已无获批封道覆盖本过道；最近一段获批封道时段为 "
+                    f"{item['latest_closure']['period']}，而最近一次确认现状为有栏，需撤栏。"
+                )
+            else:
+                item["reason"] = (
+                    f"{hhmm(minute)} 无获批封道覆盖本过道，而最近一次确认现状为有栏，需撤栏。"
+                )
+        todos.append(item)
+
+    return todos
